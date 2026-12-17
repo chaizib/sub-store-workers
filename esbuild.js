@@ -195,7 +195,28 @@ const evalRewritePlugin = {
     },
 };
 
-/** 插件：peggy 预编译 */
+/**
+ * 插件：peggy 预编译（原地精准替换）
+ *
+ * 上游 peggy 文件形如：
+ *   import peggy from 'peggy';
+ *   const grammars = String.raw`...`;
+ *   export function setXxx(...) {...}        // 可能被 parsers/index.js 具名导入
+ *   export default function getParser() {
+ *       const generated = peggy.generate(grammars);
+ *       return { parse: (input) => generated.parse(input, { setXxx, ...helpers }) };
+ *   }
+ *
+ * 旧实现把整个模块替换成一个只有 default 导出的模板，导致：
+ *   1) 任何具名导出（如 setLoonInterfaceOption）丢失 → esbuild 报 No matching export；
+ *   2) 传给 generated.parse 的辅助函数 options 全部丢失 → 运行期行为异常。
+ *
+ * 新实现只把 `peggy.generate(grammars)` 这一处调用替换为预编译产物构造式，
+ * 其余源码（import、具名导出、辅助函数、parse options）原样保留。这样：
+ *   - 上游新增导出 / 修改辅助函数都会自动跟随，无需改本插件；
+ *   - 若上游文法写法变化导致提取失败，回退到原始源码（与 trojan-uri.js 一致），
+ *     不会让构建硬失败。
+ */
 const peggyPrecompilePlugin = {
     name: 'peggy-precompile',
     setup(build) {
@@ -216,13 +237,22 @@ const peggyPrecompilePlugin = {
 
                 const source = fs.readFileSync(args.path, 'utf8');
 
-                // \u63d0\u53d6\u6587\u6cd5\u5b57\u7b26\u4e32
+                // 提取文法字符串
                 const grammarMatch = source.match(
                     /const grammars\s*=\s*String\.raw`([\s\S]*?)`;/,
                 );
                 if (!grammarMatch) {
                     console.warn(
-                        `[peggy-precompile] Could not find grammar in ${args.path}`,
+                        `[peggy-precompile] Could not find grammar in ${args.path}, 回退原始源码`,
+                    );
+                    return null;
+                }
+
+                // 定位 peggy.generate(grammars) 调用；定位不到就不动，安全回退
+                const generateCall = /peggy\.generate\(\s*grammars\s*\)/;
+                if (!generateCall.test(source)) {
+                    console.warn(
+                        `[peggy-precompile] Could not find generate call in ${args.path}, 回退原始源码`,
                     );
                     return null;
                 }
@@ -231,34 +261,32 @@ const peggyPrecompilePlugin = {
 
                 try {
                     const peggy = require('peggy');
-                    // 生成解析器源码
+                    // 生成解析器源码（commonjs，供构造式内 module.exports 使用）
                     const parserSource = peggy.generate(grammar, {
                         output: 'source',
                         format: 'commonjs',
                     });
 
-                    // 构建替代模块
-                    const contents = `
-let parser;
-export default function getParser() {
-    if (!parser) {
-        parser = (function() {
-            var module = { exports: {} };
-            var exports = module.exports;
-            ${parserSource}
-            return module.exports;
-        })();
-    }
-    return parser;
-}
-`;
+                    // 预编译产物的构造式：语义等价于原 peggy.generate(grammars) 的返回值
+                    const generatedExpr =
+                        '(function() {\n' +
+                        '            var module = { exports: {} };\n' +
+                        '            var exports = module.exports;\n' +
+                        '            ' + parserSource + '\n' +
+                        '            return module.exports;\n' +
+                        '        })()';
+
+                    // 原地替换：只换 generate 调用，其余一切原样保留。
+                    // 用函数形式替换，避免 parserSource 里的 $& / $' 被当成特殊替换模式。
+                    const contents = source.replace(generateCall, () => generatedExpr);
+
                     console.log(
-                        `[peggy-precompile] Pre-compiled: ${path.basename(args.path)}`,
+                        `[peggy-precompile] Pre-compiled in place: ${path.basename(args.path)}`,
                     );
                     return { contents, loader: 'js' };
                 } catch (e) {
                     console.error(
-                        `[peggy-precompile] Failed to compile ${path.basename(args.path)}: ${e.message}`,
+                        `[peggy-precompile] Failed to compile ${path.basename(args.path)}: ${e.message}, 回退原始源码`,
                     );
                     return null; // 回退到原始处理
                 }
